@@ -1,0 +1,421 @@
+
+setwd("D:/ANALYSIS/Amaranth_global_7.2025/SDM")
+dev.off() 
+rm(list = ls()) #clear the workspace
+
+install.packages(c("terra","dismo", "mapview", "sdm", "raster", "sp", "geodata", "dplyr", "tidyr"))
+library(terra)
+library(raster)
+library(sp)
+library(dplyr)
+library(tidyr)
+library(geodata)
+library(sdm)
+#installAll() # only first time after installing the sdm package
+library(mapview)
+library(dismo)
+
+#Load environmental data####
+#climate data - ENVIREM data (https://envirem.github.io/#downloads)
+climate_dir <- "D:/ANALYSIS/Amaranth_global_7.2025/SDM/climate/Envirem_Global"
+climate_files <- list.files(path = climate_dir, pattern = ".tif", full.names = TRUE)
+climate_stack <- stack(climate_files)
+#climate_stack <-rast(climate_files)  # loads multiple files into a SpatRaster
+extent(climate_stack)
+print(climate_stack)
+
+#soil data - ISRIC data (downloaded at https://www.soilgrids.org/); Also available directly through "geodata" package
+soil_dir <- "D:/ANALYSIS/Amaranth_global_7.2025/SDM/soil/ISRIC_15-30cm"
+soil_files <- list.files(path = soil_dir, pattern = "\\.tif", full.names = TRUE)
+file.exists(soil_files)
+#soil_stack <- rast(soil_files)  # This loads multiple files into a SpatRaster
+extent(soil_stack)
+print(soil_stack)
+
+#Harmonize and stack environmental variables. 
+#NOTE: Ensure that all the rasters are in the same projection csr: +proj=longlat +ellps=WGS84 +no_defs 
+soil_stack1 = terra::resample(soil_stack, climate_stack, method = "bilinear")
+soil_stack1 = terra::project(soil_stack1, climate_stack) 
+#Check the rsolutions and extent if it matches the climate data rasters
+res(soil_stack1)
+ext(soil_stack1)
+
+#combining climate and soil stacks
+env_stack = c(climate_stack, soil_stack1)
+names(env_stack)
+
+#Renaming to simple names
+names(env_stack) = c("annualPET", "Arid.Index", "Moist.Index", "Conti.", "embergerQ", 
+                    # "GDD0", "GDD5", "maxTCmonth", "minTWmonth", "monthCBT10","PETColdQ", 
+                    # "PETDryQ", "PETse", "PETWarmQ", "PETWetQ","therInd", "topoWet", "tri", 
+                    # "cec", "clay", "nitro", "ocd", "ocs", "pH", "sand", "silt", "soc")
+
+# Plot for visual check
+#plot(env_stack[[19]])
+
+#save the environmental stack
+writeRaster(env_stack, "env_stack.tif", overwrite = TRUE)
+env_data = terra::rast("env_stack.tif") #load the raster stack
+
+#Prepare the presence datasets####
+#Recent field collections data (tavi_cruentus)####
+tavi_cruentus = read.csv("Cruentus_TAVI.csv")
+head(tavi_cruentus)
+tavi_cruentus = tavi_cruentus[, c("lon", "lat", "sub_pop")]
+tavi_cruentus$species = "Amaranthus cruentus"
+
+#clean occurence data
+library(countrycode)
+tavi_ccodes <- countrycode(tavi_cruentus$sub_pop, origin = "country.name", destination = "iso3c") #make country codes needed for cleaning the data
+print(tavi_ccodes)
+
+tavi_cruentus$country_code <- tavi_ccodes #country code column
+head(tavi_cruentus)
+#write.csv(tavi_cruentus, "tavi_cruentus_ccode.csv", row.names = FALSE) #store the new df with country codes
+tavi_cruentus = read.csv("tavi_cruentus_ccode.csv")
+
+#clean coordinates
+library(CoordinateCleaner)
+flags_tavi_cruentus= clean_coordinates(x = tavi_cruentus, lon = "lon", lat = "lat",
+                             #countries = "country_code", 
+                             #species = "species",
+                             #tests= c( "zero","countries")) 
+summary(flags_tavi_cruentus)
+plot(flags_tavi_cruentus, lon = "lon", lat = "lat")
+#keep only the valid records
+tavi_cruentus_clean <- flags_tavi_cruentus %>% 
+  #filter(.summary == TRUE) %>% 
+  #select(lon, lat, species, country_code, .summary)
+
+head(tavi_cruentus_clean)
+write.csv(tavi_cruentus_clean, "tavi_cruentus_cleaned.csv", row.names = FALSE)
+tavi_cruentus_clean = read.csv("tavi_cruentus_cleaned.csv")
+tavi_cruentus_clean = as.data.frame(tavi_cruentus_clean)
+
+#SDM_TAVI_Cruentus
+# Download data with geodata's world function to use for our base map
+world_map <- world(resolution = 3,path = "D:/ANALYSIS/Amaranth_global_7.2025/SDM/world_map")
+my_map <- world_map
+
+# Plot the base map
+#plot(my_map, axes = TRUE, col = "grey95")
+
+# Add the points for individual observations
+points(x = tavi_cruentus_coord$lon, y = tavi_cruentus_coord$lat, col = "#66A61E", pch = 20, cex = 0.75)
+
+# Set the seed for the random-number generator to ensure results are similar
+set.seed(20250730)
+
+# Plot base map
+plot(my_map, axes = TRUE, col = "grey95")
+
+# And add those observations
+points(x = tavi_cruentus_clean$lon, y = tavi_cruentus_clean$lat, col = "#66A61E", pch = 20, cex = 0.75)
+
+#plot(env_data[[19]])  
+#points(tavi_cruentus_clean, col='red')
+
+####correlation of environmental variables
+library(usdm)
+ex_tavi <- raster::extract(env_data, tavi_cruentus_clean[, c("lon", "lat")], df = TRUE)
+head(ex_tavi)
+ex_tavi = na.omit(ex_tavi) #remove NAs that sometimes occur due to gaps in the soil variable data
+
+#vifcor # can check for correlations of rasters
+v_tavi <- vifstep(ex_tavi) #establish the vif values of rasters
+v_tavi
+env_tavi <- exclude(env_data, v_tavi) # exclude the rasters with high vif values
+env_tavi
+
+####
+library(sdm)
+tavi_cruentus_clean1 = tavi_cruentus_clean
+tavi_cruentus_clean1$species <- 1
+str(tavi_cruentus_clean1)
+tavi_cruentus_clean2 <- tavi_cruentus_clean1[, c("lon", "lat", "species")] 
+coordinates(tavi_cruentus_clean2) <- ~ lon + lat
+proj4string(tavi_cruentus_clean2) <- crs(env_tavi)  # match CRS with your raster
+
+#Convert from SpatRaster to RasterStack
+env_tavi_raster <- raster::stack(env_tavi)
+names(env_tavi) 
+
+#Train the data
+d_tavi <- sdmData(
+  formula = species ~ .,
+  train = tavi_cruentus_clean2,
+  predictors = env_tavi_raster,
+  bg = list(method = 'gRandom', n = 1000)
+)
+
+getmethodNames() # gives a list of methods that can be used in sdm
+
+####Model building and evaluation
+m_tavi <- sdm(species~., d_tavi, 
+              methods=c('glm','MAXENT','rf','brt'), 
+              replication=c('sub', 'boot'),
+         test.p=30 , n=10)
+
+m_tavi
+#m_tavi@models$species$rf$`13`@object
+
+#Model evaluation
+gui(m_tavi)
+
+####Prediction 
+p_tavi <- predict(m_tavi, 
+                  env_tavi,
+                  filename='predict_tavi.img', 
+                  overwrite= TRUE)
+p_tavi
+names(p_tavi)
+plot(p_tavi[[c(1,7,13,19)]])
+
+####Ensemble
+en_tavi <- ensemble(m_tavi, p_tavi, filename='ensemble_tavi.img',setting=list(method='weighted',stat='tss',opt=2), overwrite= TRUE)
+plot(en_tavi)
+title(main = "A. cruentus TAVI SDM",xlab = "Longitude", ylab = "Latitude")
+
+
+#GBIF A. cruentus occurence data ####
+#(downloaded at https://www.gbif.org/, accessed May 2025)
+cruentus = read.csv("cruentus_occurrence.csv")
+head(cruentus)
+colnames(cruentus)
+cruentus = cruentus[, c("decimalLongitude", "decimalLatitude", "level0Name")]
+cruentus$species = "Amaranthus cruentus"
+
+#clean occurence data
+library(countrycode)
+cruentus$level0Name[cruentus$level0Name == "México"] <- "Mexico" # "México" not recognized by countrycode
+cruentus_ccodes <- countrycode(cruentus$level0Name, origin = "country.name", destination = "iso3c")
+print(cruentus_ccodes)
+
+cruentus$country_code <- cruentus_ccodes
+head(cruentus)
+cruentus= na.omit(cruentus)
+write.csv(cruentus, "global_cruentus_ccode.csv", row.names = FALSE)
+global_cruentus = read.csv("global_cruentus_ccode.csv")
+head(global_cruentus)
+
+#clean coordinates
+library(CoordinateCleaner)
+flags_global_cruentus= clean_coordinates(x = global_cruentus, 
+                                         #lon = "decimalLongitude", 
+                                         #lat =  "decimalLatitude",
+                                         #countries = "country_code",
+                                         #species = "species",
+                                         #tests= c( "zero","countries")) 
+
+summary(flags_global_cruentus)
+#plot(flags_global_cruentus, lon = "decimalLongitude", lat = "decimalLatitude")
+
+#keep only the valid records
+cruentus_clean <- flags_global_cruentus %>% 
+filter(.summary == TRUE) %>% select(decimalLongitude, decimalLatitude, species, country_code, .summary)
+
+#cruentus_clean
+write.csv(cruentus_clean, "cruentus_cleaned.csv", row.names = FALSE)
+cruentus_clean = read.csv("cruentus_cleaned.csv")
+cruentus_clean = as.data.frame(cruentus_clean)
+colnames(cruentus_clean) = c("lon", "lat", "species", "country_code", ".summary")
+head(cruentus_clean)
+
+#SDM_cruentus (from GBIF)
+# Plot the base map
+plot(my_map,axes = TRUE, col = "grey95")
+
+# Add the points for individual observations
+points(x = cruentus_clean$lon, y = cruentus_clean$lat, col = "#66A61E", pch = 20, cex = 0.75)
+
+# Plot the first of the bioclim variables to check 
+plot(env_data[[19]])  
+points(cruentus_clean, col='red')
+
+# Set the seed for the random-number generator to ensure results are similar
+set.seed(20250707)
+
+#########correlation of environmental variables
+library(usdm)
+
+ex_cruentus <- raster::extract(env_data, cruentus_clean[, c("lon", "lat")], df = TRUE)
+head(ex_cruentus)
+
+ex_cruentus = na.omit(ex_cruentus) #remove NAs
+dim(ex_cruentus)
+
+#vifcor # can check for correlations of rasters
+v_cruentus <- vifstep(ex_cruentus) #establish the vif values of rasters
+v_cruentus
+env_cruentus <- exclude(env_data, v_cruentus) #exclude the rasters with high vif values
+env_cruentus
+
+####
+library(sdm)
+cruentus_clean1 = cruentus_clean
+cruentus_clean1$species <- 1
+cruentus_clean2 <- cruentus_clean1[, c( "lon","lat","species")] 
+coordinates(cruentus_clean2) <- ~ lon + lat
+proj4string(cruentus_clean2) <- crs(env_cruentus)  # match CRS with your raster
+
+#Convert from SpatRaster to RasterStack
+env_cruentus_raster <- raster::stack(env_cruentus)
+names(env_cruentus_raster) 
+
+####Train the data
+d_cruentus <- sdmData(formula = species ~ .,train = cruentus_clean2,predictors = env_cruentus_raster,bg = list(method = 'gRandom', n = 1000))
+getmethodNames() # gives a list of methods that can be used in sdm
+
+####Model building and evaluation
+m_cruentus <- sdm(species~., d_cruentus, methods=c('glm','MAXENT','rf'), replication='sub',test.p=30 , n=10)
+m_cruentus
+#m_cruentus@models$species$rf$`13`@object
+
+#Model evaluation
+gui(m_cruentus)
+
+####Prediction 
+p_cruentus <- predict(m_cruentus, env_cruentus, filename='predict_cruentus.img', overwrite= TRUE)
+p_cruentus
+
+####Ensemble
+en_cruentus <- ensemble(m_cruentus, p_cruentus, filename='ensemble_cruentus.img',setting=list(method='weighted',stat='tss',opt=2), overwrite= TRUE)
+en_cruentus = rast("ensemble_cruentus.img")
+plot(en_cruentus)
+title(main = "A. cruentus (GBIF) SDM",xlab = "Longitude", ylab = "Latitude")
+getVarImp(m_cruentus)
+writeRaster(en_cruentus, "ensemble_cruentus.tif", overwrite = TRUE)
+
+#Combine data (GBIF+TAVI collection)####
+cruentus_combi = rbind(cruentus_clean, tavi_cruentus_clean)
+head(cruentus_combi)
+
+cruentus_combi_coord = cruentus_combi %>% rename(longitude = lon, latitude = lat) %>% drop_na()
+dim(cruentus_combi_coord)
+
+####SDM_combined data
+# Plot the base map
+plot(my_map, axes = TRUE,  col = "grey95")
+
+# Add the points for individual observations
+points(x = cruentus_combi$lon, y = cruentus_combi$lat, col = "#66A61E", pch = 20, cex = 0.75)
+
+# Plot the first of the bioclim variables to check 
+#plot(env_data[[19]])  
+#points(cruentus_combi, col='red')
+
+# Set the seed for the random-number generator to ensure results are similar
+set.seed(20250703)
+
+#########correlation of environmental variables
+library(usdm)
+ex_cruentus_combi <- raster::extract(env_data, cruentus_combi[, c("lon", "lat")], df = TRUE)
+head(ex_cruentus_combi)
+ex_cruentus_combi = na.omit(ex_cruentus_combi) #remove NAs
+dim(ex_cruentus_combi)
+
+#vifcor # can check for correlations of rasters
+v_cruentus_combi <- vifstep(ex_cruentus_combi) #establish the vif values of rasters
+v_cruentus_combi
+env_cruentus_combi <- exclude(env_data, v_cruentus_combi) #exclude the rasters with high vif values
+env_cruentus_combi
+
+####
+library(sdm)
+cruentus_combi1 = cruentus_combi
+cruentus_combi1$species <- 1
+str(cruentus_combi1)
+cruentus_combi2 <- cruentus_combi1[, c( "lon","lat","species")] 
+coordinates(cruentus_combi2) <- ~ lon + lat
+proj4string(cruentus_combi2) <- crs(env_cruentus_combi)  # match CRS with your raster
+
+#Convert from SpatRaster to RasterStack
+env_cruentus_combi_raster <- raster::stack(env_cruentus_combi)
+names(env_cruentus_combi_raster) 
+
+####Train the data
+d_cruentus_combi <- sdmData(
+  formula = species ~ .,
+  train = cruentus_combi2,
+  predictors = env_cruentus_combi_raster,
+  bg = list(method = 'gRandom', n = 1000)
+)
+
+getmethodNames() # gives a list of methods that can be used in sdm
+
+####Model building and evaluation
+m_cruentus_combi <- sdm(species~., d_cruentus_combi, 
+                  methods=c('glm','MAXENT','rf'), 
+                  replication='sub',
+                  test.p=30 , n=10)
+
+m_cruentus_combi
+#m_cruentus_combi@models$species$rf$`13`@object
+getModelInfo(m_cruentus_combi)
+
+#Model evaluation
+gui(m_cruentus_combi)
+
+####Prediction 
+p_cruentus_combi <- predict(m_cruentus_combi, 
+                            env_cruentus_combi,
+                      filename='predict_cruentus_combi3.img', 
+                      overwrite= TRUE)
+p_cruentus_combi
+names(p_cruentus_combi)
+plot(p_cruentus_combi[[c(1,7,13,19)]])
+
+####Ensemble
+en_cruentus_combi <- ensemble(m_cruentus_combi, p_cruentus_combi, filename='ensemble_cruentus_combi.img',setting=list(method='weighted',stat='tss',opt=2), overwrite= TRUE)
+en_cruentus_combi = rast("ensemble_cruentus_combi.img")
+plot(en_cruentus_combi)
+title(main = "A. cruentus (GBIF+TAVI) SDM",xlab = "Longitude", ylab = "Latitude")
+writeRaster(en_cruentus_combi, "ensemble_cruentus_combi.tif", overwrite = TRUE)
+
+#####Variable importance and ROC curve####
+getVarImp(m_cruentus_combi)
+plot(getVarImp(m_cruentus_combi))
+plot(getVarImp(m_cruentus_combi, method='rf'))
+rcurve(m_cruentus_combi)
+
+#####Area of Applicability (AOA)####
+#aoa_cruentus_combi <- sdm::aoa(x= env_cruentus_combi,d= m_cruentus_combi )
+aoa_cruentus_combi
+plot(aoa_cruentus_combi)
+
+###PA-####
+#pa_en_cruentus = sdm::pa(x=en_cruentus, y=m_cruentus, id= "ensemble", opt = 2)
+plot(pa_en_cruentus)
+title(main = "A. cruentus (GBIF) SDM - PA",xlab = "Longitude", ylab = "Latitude")
+
+#pa_en_cruentus_combi = sdm::pa(x=en_cruentus_combi, y=m_cruentus_combi, id= "ensemble", opt = 2)
+plot(pa_en_cruentus_combi)
+title(main = "A. cruentus (GBIF+TAVI) SDM - PA",xlab = "Longitude", ylab = "Latitude")
+
+#####SDM Gap analysis####
+cruent_gap = en_cruentus_combi - en_cruentus
+plot(cruent_gap)
+title(main = "A. cruentus (change in the predicted niche)",xlab = "Longitude", ylab = "Latitude")
+writeRaster(cruent_gap, "cruentus_gap.tif", overwrite = TRUE)
+
+##showing only areas of increase and decrease####
+# Set threshold
+threshold <- 0.2
+
+# Mask values below threshold
+r_thresh <- mask(cruent_gap, cruent_gap > threshold, maskvalues=FALSE)
+
+# Plot
+plot(r_thresh, main=paste("Values >", threshold))
+title(main = "A. cruentus (increase in the predicted niche)",xlab = "Longitude", ylab = "Latitude")
+writeRaster(r_thresh, "cruentus_increase.tif", overwrite = TRUE)
+
+#find the area
+r_mask <- mask(cruent_gap, cruent_gap > threshold, maskvalues=FALSE)
+
+# Calculate area of each cell in km²
+cell_areas <- cellSize(r_mask, unit="km")
+
+# Sum only cells above threshold
+total_area <- global(cell_areas * (!is.na(r_mask)), "sum", na.rm=TRUE)
+print(total_area)
